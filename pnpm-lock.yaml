@@ -300,7 +300,7 @@ importers:
         specifier: 8.18.1
         version: 8.18.1
       baileys:
-        specifier: workspace:*
+        specifier: ^7.2.2
         version: link:../baileys
       node-datachannel:
         specifier: 0.33.6
