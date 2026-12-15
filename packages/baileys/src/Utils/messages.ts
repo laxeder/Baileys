@@ -656,6 +656,7 @@ export const generateWAMessageContent = async (
 				}
 			}
 		}
+
 		m.interactiveMessage = interactive
 	} else if (hasOptionalProperty(message, 'ptv') && message.ptv && !(options.jid && isJidNewsletter(options.jid))) {
 		const { videoMessage } = await prepareWAMessageMedia({ video: message.video }, options)
@@ -1167,6 +1168,7 @@ const normalizeInteractiveResponseMessage = (content: WAMessageContent | undefin
 		if (title) {
 			content.listResponseMessage.title = String(title)
 		}
+
 		if (description) {
 			content.listResponseMessage.description = String(description)
 		}

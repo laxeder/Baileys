@@ -62,9 +62,9 @@
     "long": "^5.2.3",
     "lru-cache": "^11.1.0",
     "pino": "^9.6",
-    "protococktail": "workspace:^",
-    "baileys-core": "workspace:^",
-    "libsignal": "workspace:^",
+    "protococktail": "^3.1058448691.0",
+    "baileys-core": "^0.6.1",
+    "libsignal": "^7.0.1",
     "ws": "^8.21.0"
   },
   "devDependencies": {
