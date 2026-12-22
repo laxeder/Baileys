@@ -1,7 +1,14 @@
 import NodeCache from '@cacheable/node-cache'
 import { Boom } from '@hapi/boom'
+import { randomUUID } from 'crypto'
+import { LRUCache } from 'lru-cache'
 import { proto } from 'protococktail'
-import { DEFAULT_CACHE_TTLS, HISTORY_SYNC_PAUSED_TIMEOUT_MS, PROCESSABLE_HISTORY_TYPES } from '../Defaults'
+import {
+	DEFAULT_CACHE_TTLS,
+	HISTORY_SYNC_PAUSED_TIMEOUT_MS,
+	PLACEHOLDER_MAX_AGE_SECONDS,
+	PROCESSABLE_HISTORY_TYPES
+} from '../Defaults'
 import type {
 	BotListInfo,
 	BusinessAgent,
@@ -26,7 +33,8 @@ import type {
 	WAPrivacyValue,
 	WAReadReceiptsValue
 } from '../Types'
-import { ALL_WA_PATCH_NAMES, DisconnectReason } from '../Types'
+import type { ResolvedUsername, UsernameAvailability, UsernameInfo, UsernameUpdate } from '../Types'
+import { ALL_WA_PATCH_NAMES, DisconnectReason, QueryIds } from '../Types'
 import type { QuickReplyAction } from '../Types/Bussines.js'
 import type { LabelActionBody } from '../Types/Label'
 import { SyncState } from '../Types/State'
@@ -40,9 +48,13 @@ import {
 	getHistoryMsg,
 	isAppStateSyncIrrecoverable,
 	isMissingKeyError,
+	isUsernameKey,
 	newLTHashState,
-	processSyncAction
+	normalizeUsername,
+	processSyncAction,
+	validateUsername
 } from '../Utils'
+import { makeNonAdminMessageCheck } from '../Utils/admin-only-groups'
 import { applyAppStatePage } from '../Utils/app-state'
 import {
 	agentIdOf,
@@ -57,14 +69,16 @@ import {
 } from '../Utils/chat-assignment'
 import { decodeSyncActionData, encodeSyncActionData } from '../Utils/group-history-toggle'
 import { makeKeyedMutex, makeMutex } from '../Utils/make-mutex'
+import { claimInboundMessage } from '../Utils/message-claim'
 import { MessageSecretStore } from '../Utils/message-secret-store'
 import processMessage from '../Utils/process-message'
-import { buildTcTokenFromJid } from '../Utils/tc-token-utils'
+import { buildTcTokenFromJid, readTcToken } from '../Utils/tc-token-utils'
 import {
 	assertNodeErrorFree,
 	type BinaryNode,
 	getBinaryNodeChild,
 	getBinaryNodeChildren,
+	getBinaryNodeChildString,
 	isHostedLidUser,
 	isHostedPnUser,
 	isLidUser,
@@ -74,10 +88,12 @@ import {
 	reduceBinaryNodeToDictionary,
 	S_WHATSAPP_NET
 } from '../WABinary'
-import { USyncQuery, USyncUser } from '../WAUSync'
+import { type StatusData, USyncQuery, type USyncQueryResultList, USyncUser } from '../WAUSync'
 import { executeWMexQuery } from './mex'
 import { makeSocket } from './socket.js'
 
+// WAWebMexFetchTextStatusListJobQuery
+const FETCH_TEXT_STATUS_QUERY_ID = '24072923595647473'
 // WAWebMexUpdateTextStatusJobMutation
 const UPDATE_TEXT_STATUS_QUERY_ID = '9152604461510864'
 // WAWebTextStatusUtils.TEXT_STATUS_DURATION_INFINITE: the About stays until it is changed
@@ -122,6 +138,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		registerConnectionEndHandler,
 		getMediaHost
 	} = sock
+	const isBlockedNonAdminMessage = makeNonAdminMessageCheck(config, signalRepository.lidMapping, logger)
 
 	const getLIDForPN = signalRepository.lidMapping.getLIDForPN.bind(signalRepository.lidMapping)
 
@@ -134,7 +151,9 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		/** AB prop 9666: gate tctoken on profile picture IQs. WA Web default: true. */
 		profilePicPrivacyToken: true,
 		/** AB prop 14303: issue tctokens to LID instead of PN. WA Web default: false. */
-		lidTrustedTokenIssueToLid: false
+		lidTrustedTokenIssueToLid: false,
+		/** AB prop 3639: placeholder_message_resend_maximum_days_limit. WA Web default: 14 days. */
+		placeholderMessageResendMaxDays: PLACEHOLDER_MAX_AGE_SECONDS / (24 * 60 * 60)
 	}
 
 	let syncState: SyncState = SyncState.Connecting
@@ -196,10 +215,12 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		}) as CacheStore)
 
 	/**
-	 * Idempotency cache for `processMessage` (M8 — Stage 8). TTL of 10 minutes
-	 * covers typical retry/redelivery windows without keeping entries forever.
-	 * Stored as `boolean` so the value's meaningless — presence alone signals
-	 * "already processed".
+	 * Idempotency cache for the M8 guard. The receive path claims the
+	 * `(msgId, chat, sender)` key of an inbound message here before it emits
+	 * `messages.upsert`, so a redelivered stanza reaches no consumer.
+	 * `processMessage` claims the same key for callers that reach it directly. The TTL of 10 minutes covers
+	 * typical retry and redelivery windows without keeping entries forever.
+	 * The stored value is meaningless: presence alone marks the message as seen.
 	 */
 	const processedMessageCache: CacheStore = new NodeCache<boolean>({
 		stdTTL: 10 * 60,
@@ -352,16 +373,93 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		return botList
 	}
 
-	const fetchStatus = async (...jids: string[]) => {
-		const usyncQuery = new USyncQuery().withStatusProtocol()
+	/** WAWebMexFetchTextStatusListJob: the privacy token lets contacts who haven't saved us share their About */
+	const fetchTextStatuses = async (jids: string[]) => {
+		const input = await Promise.all(
+			jids.map(async jid => {
+				// tokens come from chats, whose LID is known already, so don't look up the others one by one
+				const token = await readTcToken(sock, jid, logger, { useUSync: false })
+				return { jid, ...(token ? { privacy_token: { tctoken: Buffer.from(token).toString('base64') } } : {}) }
+			})
+		)
+		const entries = await executeWMexQuery<
+			| ({
+					jid: string
+					text?: string | null
+					emoji?: { content?: string | null } | null
+					ephemeral_duration_sec?: number | null
+					last_update_time?: string | number | null
+			  } | null)[]
+			| null
+		>({ input }, FETCH_TEXT_STATUS_QUERY_ID, 'xwa2_text_status_list', query, generateMessageTag)
 
-		for (const jid of jids) {
+		const statuses = new Map<string, StatusData>()
+		for (const entry of entries || []) {
+			if (!entry?.jid) {
+				continue
+			}
+
+			const duration = Number(entry.ephemeral_duration_sec)
+			const updatedAt = Number(entry.last_update_time)
+			statuses.set(jidNormalizedUser(entry.jid), {
+				status: entry.text || null,
+				// the same date the older query gives when there is none; negative values mean there never was an About
+				setAt: new Date(updatedAt > 0 ? updatedAt * 1000 : 0),
+				...(entry.emoji?.content ? { emoji: entry.emoji.content } : {}),
+				...(duration > 0 ? { duration } : {})
+			})
+		}
+
+		return statuses
+	}
+
+	/** get the About of one or more users */
+	const fetchStatus = async (...jids: string[]): Promise<USyncQueryResultList[] | undefined> => {
+		const users = [...new Set(jids.map(jid => jidNormalizedUser(jid) || jid))]
+		const found = new Map<string, USyncQueryResultList>()
+		const mexUsers = users.filter(
+			jid => !!isPnUser(jid) || !!isLidUser(jid) || !!isHostedPnUser(jid) || !!isHostedLidUser(jid)
+		)
+		if (mexUsers.length) {
+			try {
+				for (const [id, status] of await fetchTextStatuses(mexUsers)) {
+					found.set(id, { id, status })
+				}
+			} catch (err) {
+				logger.debug({ err }, 'could not fetch text statuses, using the older query')
+			}
+		}
+
+		const unanswered = users.filter(jid => {
+			const about = found.get(jid)?.status as StatusData | undefined
+			return !about?.status && !about?.emoji
+		})
+		if (!unanswered.length) {
+			return [...found.values()]
+		}
+
+		const usyncQuery = new USyncQuery().withStatusProtocol()
+		for (const jid of unanswered) {
 			usyncQuery.withUser(new USyncUser().withId(jid))
 		}
 
-		const result = await sock.executeUSyncQuery(usyncQuery)
-		if (result) {
-			return result.list
+		try {
+			const result = await sock.executeUSyncQuery(usyncQuery)
+			for (const item of result?.list || []) {
+				const id = jidNormalizedUser(item.id)
+				if (!found.has(id) || (item.status as StatusData | undefined)?.status) {
+					found.set(id, item)
+				}
+			}
+
+			return result || found.size ? [...found.values()] : undefined
+		} catch (err) {
+			if (unanswered.some(jid => !found.has(jid))) {
+				throw err
+			}
+
+			logger.debug({ err }, 'older status query failed, keeping the empty answers')
+			return [...found.values()]
 		}
 	}
 
@@ -442,14 +540,23 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		})
 	}
 
-	/** update the profile status (About) for yourself */
-	const updateProfileStatus = async (status: string) => {
+	/** update the profile status (About) for yourself; `duration` is in seconds, without it the About stays */
+	const updateProfileStatus = async (
+		status: string,
+		{ emoji, duration }: { emoji?: string; duration?: number } = {}
+	) => {
+		if (duration !== undefined && !(Number.isInteger(duration) && duration > 0)) {
+			throw new Boom('The duration must be a whole number of seconds above 0', { statusCode: 400 })
+		}
+
 		const text = status === '' ? null : status
-		const ephemeralDurationSec = text === null ? 0 : TEXT_STATUS_DURATION_INFINITE
+		// WAWebTextStatusParseUtils: clearing the About sends 0
+		const ephemeralDurationSec = text === null && !emoji ? 0 : (duration ?? TEXT_STATUS_DURATION_INFINITE)
 		const result = await executeWMexQuery<{ result?: string }>(
 			{
 				input: {
 					text,
+					...(emoji ? { emoji: { content: emoji } } : {}),
 					ephemeral_duration_sec: ephemeralDurationSec
 				}
 			},
@@ -467,6 +574,238 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		await chatModify({ pushNameSetting: name }, '')
 	}
 
+	// WA Web sends one session id with the availability checks and the set that follows them
+	// (WAWebUsernameCreationActionLogger.getSessionId)
+	const usernameSessionId = randomUUID()
+
+	const assertValidUsername = (username: string) => {
+		const error = validateUsername(username)
+		if (error) {
+			throw new Boom(`Invalid username: ${error}`, { statusCode: 400, data: { error } })
+		}
+	}
+
+	const updateMeUsername = (username: string | null) => {
+		if (authState.creds.me && authState.creds.me.username !== (username ?? undefined)) {
+			ev.emit('creds.update', { me: { ...authState.creds.me, username: username ?? undefined } })
+		}
+	}
+
+	/** serializes username reads and changes, so a stale read never overwrites `creds.me.username` */
+	const usernameMutex = makeMutex()
+
+	/** fetch your own username, its state and its username key */
+	const getUsername = (): Promise<UsernameInfo> => usernameMutex.mutex(fetchUsername)
+
+	/**
+	 * Applies your username from an account sync notification, after any username read or change
+	 * already in flight, so their older answer cannot overwrite it.
+	 * @internal
+	 */
+	const applySyncedOwnUsername = (username: string | null) => usernameMutex.mutex(() => updateMeUsername(username))
+
+	const fetchUsername = async (): Promise<UsernameInfo> => {
+		try {
+			const result = await executeWMexQuery<{
+				username_info?: { username?: string | null; state?: string | null; pin?: string | null } | null
+			} | null>({}, QueryIds.USERNAME_GET, 'xwa2_username_get', query, generateMessageTag)
+			const info = result?.username_info
+			const username = info?.username ? normalizeUsername(info.username) : null
+			updateMeUsername(username)
+			return {
+				username,
+				state: info?.state === 'ACTIVE' || info?.state === 'RESERVED' ? info.state : null,
+				key: info?.pin || null
+			}
+		} catch (error) {
+			// no username set (WAWebMexGetUsernameJob)
+			if (error instanceof Boom && error.output.statusCode === 404) {
+				updateMeUsername(null)
+				return { username: null, state: null, key: null }
+			}
+
+			throw error
+		}
+	}
+
+	const sendSetUsername = async (variables: Record<string, unknown>) => {
+		const result = await executeWMexQuery<{ result?: string } | null>(
+			variables,
+			QueryIds.USERNAME_SET,
+			'xwa2_username_set',
+			query,
+			generateMessageTag
+		)
+		if (result?.result !== 'SUCCESS') {
+			throw new Boom('Failed to set username', { statusCode: 400, data: result })
+		}
+	}
+
+	/** set or change your own username. Throws a Boom with a `UsernameErrorCode` status when WhatsApp refuses it */
+	const setUsername = async (username: string) => {
+		username = normalizeUsername(username)
+		assertValidUsername(username)
+		await usernameMutex.mutex(async () => {
+			const { state } = await fetchUsername()
+			await sendSetUsername({
+				input: username,
+				reserved: state === 'RESERVED',
+				session_id: usernameSessionId,
+				source: 'USER_INPUT'
+			})
+			updateMeUsername(username)
+		})
+	}
+
+	/** remove your own username */
+	const removeUsername = () =>
+		usernameMutex.mutex(async () => {
+			// an empty variables object removes the username (WAWebMexSetUsernameJob)
+			await sendSetUsername({})
+			updateMeUsername(null)
+		})
+
+	/** check whether a username can be taken, with suggestions from WhatsApp when it cannot */
+	const checkUsernameAvailability = async (username: string): Promise<UsernameAvailability> => {
+		username = normalizeUsername(username)
+		assertValidUsername(username)
+		const result = await executeWMexQuery<{ result?: string; suggestions?: string[] | null } | null>(
+			{ input: username, session_id: usernameSessionId, source: 'USER_INPUT' },
+			QueryIds.USERNAME_CHECK,
+			'xwa2_username_check',
+			query,
+			generateMessageTag
+		)
+		return {
+			available: result?.result === 'SUCCESS',
+			suggestions: result?.suggestions ?? []
+		}
+	}
+
+	const sendSetUsernameKey = async (variables: { pin?: string }) => {
+		const result = await executeWMexQuery<{ result?: string } | null>(
+			variables,
+			QueryIds.USERNAME_KEY_SET,
+			'xwa2_username_pin_set',
+			query,
+			generateMessageTag
+		)
+		if (result?.result !== 'SUCCESS') {
+			throw new Boom('Failed to set username key', { statusCode: 400, data: result })
+		}
+	}
+
+	/** set the username key (PIN) people must enter to start a chat with you by username */
+	const setUsernameKey = async (key: string) => {
+		if (!isUsernameKey(key)) {
+			throw new Boom('Invalid username key, expected 4 digits or 6 uppercase letters and digits', {
+				statusCode: 400
+			})
+		}
+
+		await sendSetUsernameKey({ pin: key })
+	}
+
+	/** remove the username key, so anyone with your username can start a chat with you */
+	const removeUsernameKey = async () => {
+		// an empty variables object removes the key (WAWebMexSetUsernameKeyJob)
+		await sendSetUsernameKey({})
+	}
+
+	// last username emitted per user, so a username repeated on every message is emitted once
+	const knownUsernames = new LRUCache<string, string>({ max: 5_000 })
+
+	/** emit `contacts.update` for usernames learned from WhatsApp, the way WA Web updates its contact records */
+	const learnUsernames = (updates: UsernameUpdate[]) => {
+		const contacts: { id: string; username: string | undefined }[] = []
+		for (const update of updates) {
+			if (!update.id || update.username === undefined || update.username === '') continue
+
+			const id = jidNormalizedUser(update.id)
+			const username = update.username === null ? null : normalizeUsername(update.username)
+			if (!id || shouldIgnoreJid(id) || knownUsernames.get(id) === (username ?? '')) continue
+
+			knownUsernames.set(id, username ?? '')
+			// a removed username is sent as an explicit `undefined`, which Object.assign and spreads apply
+			contacts.push({ id, username: username ?? undefined })
+		}
+
+		if (contacts.length) {
+			ev.emit('contacts.update', contacts)
+		}
+	}
+
+	/** fetch the usernames of users. `null` means the user has no username */
+	const fetchUsernames = async (...jids: string[]) => {
+		const usyncQuery = new USyncQuery().withUsernameProtocol()
+		for (const jid of jids) {
+			usyncQuery.withUser(new USyncUser().withId(jid))
+		}
+
+		const result = await sock.executeUSyncQuery(usyncQuery)
+		const usernames = (result?.list ?? []).map(({ id, username }) => ({
+			id,
+			// an empty <username> means the user has none (WAWebHandleUsernameSync)
+			username: typeof username === 'string' ? username : null
+		}))
+		learnUsernames(usernames)
+		return usernames
+	}
+
+	/**
+	 * find the account behind a username, as WA Web does when you search for one (WAWebQueryExistsJob).
+	 * Pass the username key when the account has one
+	 */
+	const resolveUsername = async (username: string, { key }: { key?: string } = {}): Promise<ResolvedUsername> => {
+		username = normalizeUsername(username)
+		const result = await query({
+			tag: 'iq',
+			attrs: { to: S_WHATSAPP_NET, type: 'get', xmlns: 'usync' },
+			content: [
+				{
+					tag: 'usync',
+					attrs: { context: 'interactive', mode: 'query', sid: generateMessageTag(), last: 'true', index: '0' },
+					content: [
+						{ tag: 'query', attrs: {}, content: [{ tag: 'contact', attrs: { addressing_mode: 'lid' } }] },
+						{
+							tag: 'list',
+							attrs: {},
+							content: [
+								{
+									tag: 'user',
+									attrs: {},
+									content: [{ tag: 'contact', attrs: { username, ...(key ? { pin: key } : {}) } }]
+								}
+							]
+						}
+					]
+				}
+			]
+		})
+
+		const list = getBinaryNodeChildren(getBinaryNodeChild(getBinaryNodeChild(result, 'usync'), 'list'), 'user')
+		const contact = getBinaryNodeChild(list[0], 'contact')
+		if (list.length !== 1 || !contact) {
+			return null
+		}
+
+		assertNodeErrorFree(contact)
+		if (contact.attrs.type === 'out') {
+			return null
+		}
+
+		// the server leaves out the jid when the username key is missing or wrong
+		if (!list[0]!.attrs.jid) {
+			return { keyRequired: true }
+		}
+
+		const lid = jidNormalizedUser(list[0]!.attrs.jid)
+		const resolved = contact.attrs.username ? normalizeUsername(contact.attrs.username) : username
+		knownUsernames.set(lid, resolved)
+		ev.emit('contacts.upsert', [{ id: lid, username: resolved }])
+		return { lid, username: resolved }
+	}
+
 	const fetchBlocklist = async () => {
 		const result = await query({
 			tag: 'iq',
@@ -477,8 +816,13 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			}
 		})
 
-		const listNode = getBinaryNodeChild(result, 'list')
-		return getBinaryNodeChildren(listNode, 'item').map(n => n.attrs.jid)
+		const items = getBinaryNodeChildren(getBinaryNodeChild(result, 'list'), 'item')
+		// blocked accounts can carry their username (WASmaxInBlocklistsUsernameMixin)
+		learnUsernames(items.map(({ attrs }) => ({ id: attrs.jid, username: attrs.username })))
+		const blocklist = items.map(n => n.attrs.jid)
+		// the IQ returns the whole list, so WA Web replaces its stored blocklist with it
+		ev.emit('blocklist.set', { blocklist: blocklist.filter((jid): jid is string => !!jid) })
+		return blocklist
 	}
 
 	const updateBlockStatus = async (jid: string, action: 'block' | 'unblock') => {
@@ -570,23 +914,27 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		const profileNode = getBinaryNodeChild(results, 'business_profile')
 		const profiles = getBinaryNodeChild(profileNode, 'profile')
 		if (profiles) {
-			const address = getBinaryNodeChild(profiles, 'address')
-			const description = getBinaryNodeChild(profiles, 'description')
-			const website = getBinaryNodeChild(profiles, 'website')
-			const email = getBinaryNodeChild(profiles, 'email')
-			const category = getBinaryNodeChild(getBinaryNodeChild(profiles, 'categories'), 'category')
+			const websites = getBinaryNodeChildren(profiles, 'website')
+				.map(site => {
+					const content = site.content
+					if (Buffer.isBuffer(content) || content instanceof Uint8Array) {
+						return Buffer.from(content).toString('utf-8')
+					}
+
+					return typeof content === 'string' ? content : ''
+				})
+				.filter(Boolean)
 			const businessHours = getBinaryNodeChild(profiles, 'business_hours')
 			const businessHoursConfig = businessHours
 				? getBinaryNodeChildren(businessHours, 'business_hours_config')
 				: undefined
-			const websiteStr = website?.content?.toString()
 			return {
 				wid: profiles.attrs?.jid,
-				address: address?.content?.toString(),
-				description: description?.content?.toString() || '',
-				website: websiteStr ? [websiteStr] : [],
-				email: email?.content?.toString(),
-				category: category?.content?.toString(),
+				address: getBinaryNodeChildString(profiles, 'address'),
+				description: getBinaryNodeChildString(profiles, 'description') || '',
+				website: websites,
+				email: getBinaryNodeChildString(profiles, 'email'),
+				category: getBinaryNodeChildString(getBinaryNodeChild(profiles, 'categories'), 'category'),
 				business_hours: {
 					timezone: businessHours?.attrs?.timezone,
 					business_config: businessHoursConfig?.map(({ attrs }) => attrs as unknown as WABusinessHoursConfig)
@@ -617,11 +965,14 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		})
 	}
 
-	const newAppStateChunkHandler = (isInitialSync: boolean) => {
+	const newAppStateChunkHandler = (isInitialSync: boolean, isFirstSync = false) => {
 		return {
 			onMutation(mutation: ChatMutation) {
 				// WhatsApp Web drops the secrets of messages these actions delete
 				void messageSecretStore.applySyncAction(mutation)
+				// a collection synced for the first time holds past deletions, the chat may have new messages since
+				if (isFirstSync && mutation.syncAction.value?.deleteChatAction) return
+
 				processSyncAction(
 					mutation,
 					ev,
@@ -632,6 +983,14 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			}
 		}
 	}
+
+	const emitAppStateMutations = async (mutations: ChatMutation[], isInitialSync: boolean, isFirstSync: boolean) => {
+		const { onMutation } = newAppStateChunkHandler(isInitialSync, isFirstSync)
+		for (const mutation of mutations) onMutation(mutation)
+	}
+
+	/** delivers a collection as one batch when its sync isn't buffered */
+	const emitAppStateBatch = ev.createBufferedFunction(emitAppStateMutations)
 
 	const appStateQuery = async (collection: BinaryNode) => {
 		const reply: BinaryNode = await query({
@@ -786,8 +1145,12 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			}
 		} finally {
 			if (!rebuild || committed) {
-				const { onMutation } = newAppStateChunkHandler(isInitialSync)
-				for (const mutation of Object.values(mutations)) onMutation(mutation)
+				// a directory rebuild answers a getter, so its events go out right away
+				await (ensureAssignments ? emitAppStateMutations : emitAppStateBatch)(
+					Object.values(mutations),
+					isInitialSync,
+					!initialVersion
+				)
 				// Compare with the final directory, as pages after the snapshot can restore what it lacks.
 				const missing = replaced
 					? await missingAfterSnapshot(
@@ -803,15 +1166,42 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		}
 	}
 
+	/** resolves to whether every collection is now up to date */
+	const syncAppStateCollections = async (collections: readonly WAPatchName[], isInitialSync: boolean) => {
+		const connection = appStateConnection
+		let complete = true
+		for (const name of new Set(collections)) {
+			if (!isAppStateConnectionActive(connection)) return false
+			const state = await appStatePatchMutex.mutex(name, () => syncAppStateCollection(name, isInitialSync, connection))
+			complete = !!state && complete
+		}
+
+		return complete
+	}
+
 	const resyncAppState = ev.createBufferedFunction(
 		async (collections: readonly WAPatchName[], isInitialSync: boolean) => {
-			const connection = appStateConnection
-			for (const name of new Set(collections)) {
-				if (!isAppStateConnectionActive(connection)) return
-				await appStatePatchMutex.mutex(name, () => syncAppStateCollection(name, isInitialSync, connection))
-			}
+			await syncAppStateCollections(collections, isInitialSync)
 		}
 	)
+
+	/**
+	 * The first sync of an account that gets no history. It leaves the event buffer alone, so messages keep
+	 * flowing, and it isn't marked as initial: chat settings would then wait for chats that never arrive.
+	 */
+	const syncAppStateInBackground = () => {
+		logger.info('No history sync to wait for, syncing app state in the background')
+		syncAppStateCollections(ALL_WA_PATCH_NAMES, false)
+			.then(complete => {
+				// an unfinished sync runs again on the next connection
+				if (complete && !authState.creds.accountSyncCounter) {
+					// deliver what was synced before the counter says there is nothing left to sync
+					ev.flush()
+					ev.emit('creds.update', { accountSyncCounter: 1 })
+				}
+			})
+			.catch(error => onUnexpectedError(error, 'initial app state sync'))
+	}
 
 	/**
 	 * fetch the profile picture of a user/group
@@ -881,24 +1271,22 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		const me = authState.creds.me!
 		const isAvailableType = type === 'available'
 		if (isAvailableType || type === 'unavailable') {
-			if (!me.name) {
-				logger.warn('no name present, ignoring presence update request...')
-				return
-			}
-
 			ev.emit('connection.update', { isOnline: isAvailableType })
 
 			if (isAvailableType) {
 				void sendUnifiedSession()
 			}
 
-			await sendNode({
-				tag: 'presence',
-				attrs: {
-					name: me.name.replace(/@/g, ''),
-					type
-				}
-			})
+			// WA Web (WACommsInit, WASmaxPresenceAvailabilityRPC) sends <presence type="available"/> on
+			// every connect, with `name` optional. Right after pairing a personal account has no push name
+			// until critical_block syncs, and dropping the presence left the phone showing the linked
+			// device as not connected until some other activity.
+			const attrs: BinaryNode['attrs'] = { type }
+			if (me.name) {
+				attrs.name = me.name.replace(/@/g, '')
+			}
+
+			await sendNode({ tag: 'presence', attrs })
 		} else {
 			const { server } = jidDecode(toJid)!
 			const isLid = server === 'lid'
@@ -1092,6 +1480,14 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		const lidIssueProp = props['14303'] ?? props['lid_trusted_token_issue_to_lid']
 		if (lidIssueProp !== undefined) {
 			serverProps.lidTrustedTokenIssueToLid = lidIssueProp === 'true' || lidIssueProp === '1'
+		}
+
+		const placeholderMaxDaysProp = props['3639'] ?? props['placeholder_message_resend_maximum_days_limit']
+		if (placeholderMaxDaysProp !== undefined) {
+			const days = Number(placeholderMaxDaysProp)
+			if (Number.isFinite(days) && days >= 0) {
+				serverProps.placeholderMessageResendMaxDays = days
+			}
 		}
 
 		logger.debug({ serverProps }, 'fetched props')
@@ -1316,7 +1712,12 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		await Promise.all([fetchProps(), fetchBlocklist(), fetchPrivacySettings()])
 	}
 
-	const upsertMessage = ev.createBufferedFunction(async (msg: WAMessage, type: MessageUpsertType) => {
+	/** `claim` comes from the receive path, `handedOver` turns true once processMessage owns the claimed key */
+	const applyUpsert = async (
+		msg: WAMessage,
+		type: MessageUpsertType,
+		claim?: { key?: string; handedOver: boolean }
+	) => {
 		ev.emit('messages.upsert', { messages: [msg], type })
 
 		if (!!msg.pushName) {
@@ -1390,7 +1791,12 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		}
 
 		// State machine: decide on sync and flush
-		if (historyMsg && syncState === SyncState.AwaitingInitialSync) {
+		// only our own phone sends history, processMessage drops the notification from anyone else
+		// an answer to one of our own requests is not the initial sync
+		const isOnDemandHistory =
+			historyMsg?.syncType === proto.Message.HistorySyncType.ON_DEMAND ||
+			historyMsg?.syncType === proto.Message.HistorySyncType.RECENT_CONVERSATIONS_ON_DEMAND
+		if (historyMsg && !isOnDemandHistory && msg.key.fromMe && syncState === SyncState.AwaitingInitialSync) {
 			if (awaitingSyncTimeout) {
 				clearTimeout(awaitingSyncTimeout)
 				awaitingSyncTimeout = undefined
@@ -1404,6 +1810,9 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				syncState = SyncState.Online
 				logger.info('History sync skipped, transitioning to Online state and flushing buffer')
 				ev.flush()
+				if (!authState.creds.accountSyncCounter) {
+					syncAppStateInBackground()
+				}
 			}
 		}
 
@@ -1426,6 +1835,8 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			}
 		}
 
+		if (claim) claim.handedOver = true
+
 		await Promise.all([
 			(async () => {
 				if (shouldProcessHistoryMsg) {
@@ -1437,6 +1848,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				shouldProcessHistoryMsg,
 				placeholderResendCache,
 				processedMessageCache,
+				claimedKey: claim?.key,
 				messageSecretStore,
 				ev,
 				creds: authState.creds,
@@ -1447,7 +1859,8 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				// Stage 11: thread the per-socket media-CDN host into
 				// history-sync downloads inside processMessage.
 				getMediaHost,
-				upsertType: type
+				upsertType: type,
+				isBlockedNonAdminMessage
 			})
 		])
 
@@ -1455,6 +1868,33 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		if (msg.message?.protocolMessage?.appStateSyncKeyShare && syncState === SyncState.Syncing) {
 			logger.info('App state sync key arrived, triggering app state sync')
 			await doAppStateSync()
+		}
+	}
+
+	const upsertMessage = ev.createBufferedFunction((msg: WAMessage, type: MessageUpsertType) => applyUpsert(msg, type))
+
+	/** upserts a message from a received stanza, a redelivered copy reaches no consumer (M8) */
+	const upsertInboundMessage = ev.createBufferedFunction(async (msg: WAMessage, type: MessageUpsertType) => {
+		// a stub shares the id of the event it describes, so it is not claimed
+		const claim = msg.message
+			? await claimInboundMessage(msg, processedMessageCache, authState.creds.me?.id, logger)
+			: { duplicate: false }
+		if (claim.duplicate) return
+
+		const handover = { key: claim.key, handedOver: false }
+		try {
+			await applyUpsert(msg, type, handover)
+		} catch (error) {
+			// processMessage releases a key it received, a key it never received is released here
+			if (handover.key !== undefined && !handover.handedOver) {
+				try {
+					await processedMessageCache.del(handover.key)
+				} catch (delErr) {
+					logger.warn({ err: delErr }, 'upsertInboundMessage: failed to release the M8 claim after error')
+				}
+			}
+
+			throw error
 		}
 	})
 
@@ -1517,6 +1957,16 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		logger.info('Connection is now AwaitingInitialSync, buffering events')
 		ev.buffer()
 
+		// On reconnection (accountSyncCounter > 0), the server does not push
+		// history sync notifications — the device already has its data.
+		// Skip the 20s wait and go online immediately.
+		if (authState.creds.accountSyncCounter > 0) {
+			logger.info('Reconnection with existing sync data, skipping history sync wait. Transitioning to Online.')
+			syncState = SyncState.Online
+			setTimeout(() => ev.flush(), 0)
+			return
+		}
+
 		const willSyncHistory = shouldSyncHistoryMessage(
 			proto.Message.HistorySyncNotification.create({
 				syncType: proto.HistorySync.HistorySyncType.RECENT
@@ -1527,16 +1977,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			logger.info('History sync is disabled by config, not waiting for notification. Transitioning to Online.')
 			syncState = SyncState.Online
 			setTimeout(() => ev.flush(), 0)
-			return
-		}
-
-		// On reconnection (accountSyncCounter > 0), the server does not push
-		// history sync notifications — the device already has its data.
-		// Skip the 20s wait and go online immediately.
-		if (authState.creds.accountSyncCounter > 0) {
-			logger.info('Reconnection with existing sync data, skipping history sync wait. Transitioning to Online.')
-			syncState = SyncState.Online
-			setTimeout(() => ev.flush(), 0)
+			syncAppStateInBackground()
 			return
 		}
 
@@ -1552,11 +1993,10 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				syncState = SyncState.Online
 				ev.flush()
 
-				// Increment so subsequent reconnections skip the 20s wait.
+				// Once complete, it raises accountSyncCounter so subsequent reconnections skip the 20s wait.
 				// Late-arriving history is still processed via processMessage
 				// regardless of the state machine phase.
-				const accountSyncCounter = (authState.creds.accountSyncCounter || 0) + 1
-				ev.emit('creds.update', { accountSyncCounter })
+				syncAppStateInBackground()
 			}
 		}, 20_000)
 	})
@@ -1580,14 +2020,6 @@ export const makeChatsSocket = (config: SocketConfig) => {
 
 		logger.info({ collections }, 'app state sync key arrived, re-syncing blocked collections')
 		resyncAppState(collections, false).catch(error => onUnexpectedError(error, 'blocked collections resync'))
-	})
-
-	ev.on('lid-mapping.update', async ({ lid, pn }) => {
-		try {
-			await signalRepository.lidMapping.storeLIDPNMappings([{ lid, pn }])
-		} catch (error) {
-			logger.warn({ lid, pn, error }, 'Failed to store LID-PN mapping')
-		}
 	})
 
 	registerConnectionEndHandler(() => {
@@ -1629,6 +2061,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		notificationMutex,
 		fetchPrivacySettings,
 		upsertMessage,
+		upsertInboundMessage,
 		appPatch,
 		sendPresenceUpdate,
 		presenceSubscribe,
@@ -1640,6 +2073,16 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		removeProfilePicture,
 		updateProfileStatus,
 		updateProfileName,
+		getUsername,
+		setUsername,
+		removeUsername,
+		checkUsernameAvailability,
+		setUsernameKey,
+		removeUsernameKey,
+		resolveUsername,
+		fetchUsernames,
+		learnUsernames,
+		applySyncedOwnUsername,
 		updateBlockStatus,
 		updateDisableLinkPreviewsPrivacy,
 		updateCallPrivacy,

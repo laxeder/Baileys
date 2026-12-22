@@ -11,3 +11,4 @@ export { entersState } from './util.js';
 export { FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE } from './audio.js';
 export { createNodeDatachannelDialer } from './relay/node.js';
 export { createBrowserDatachannelDialer } from './relay/browser.js';
+export { createUdpDialer } from './relay/udp.js';
